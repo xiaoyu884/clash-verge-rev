@@ -1,5 +1,10 @@
+mod diagnostic;
+
+pub use diagnostic::RequestDiagnostic;
+
 use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose};
+use diagnostic::{FallbackError, LegacyTls, ResponseBody};
 use reqwest::{
     Client, Proxy, StatusCode, Url,
     header::{HeaderMap, HeaderValue, USER_AGENT},
@@ -184,15 +189,14 @@ impl NetworkClient {
         })
     }
 
-    fn context_reqwest_error(err: reqwest::Error, context: &'static str) -> anyhow::Error {
+    fn context_reqwest_error(
+        err: reqwest::Error,
+        context: impl std::fmt::Display + Send + Sync + 'static,
+    ) -> anyhow::Error {
         let legacy_tls = Self::is_legacy_tls_protocol_error(&err);
-        let err = anyhow::Error::new(err).context(context);
+        let err = anyhow::Error::new(err.without_url()).context(context);
 
-        if legacy_tls {
-            err.context("Remote server uses legacy TLS; only TLS 1.2/1.3 is supported. TLS 1.0/1.1 is insecure")
-        } else {
-            err
-        }
+        if legacy_tls { err.context(LegacyTls) } else { err }
     }
 
     fn is_legacy_tls_protocol_error(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -238,28 +242,6 @@ impl NetworkClient {
     }
 
     fn combine_fallback_errors(platform: anyhow::Error, fallback: anyhow::Error) -> anyhow::Error {
-        #[derive(Debug)]
-        struct FallbackError {
-            platform: anyhow::Error,
-            fallback: anyhow::Error,
-        }
-
-        impl std::fmt::Display for FallbackError {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(
-                    formatter,
-                    "static webpki roots fallback failed after platform TLS verifier failed: {:#}",
-                    self.fallback
-                )
-            }
-        }
-
-        impl std::error::Error for FallbackError {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(self.platform.as_ref())
-            }
-        }
-
         anyhow::Error::new(FallbackError { platform, fallback })
     }
 
@@ -314,7 +296,7 @@ impl NetworkClient {
         let body = response
             .text()
             .await
-            .map_err(|e| Self::context_reqwest_error(e, "Failed to read response body"))?;
+            .map_err(|e| Self::context_reqwest_error(e, ResponseBody(status)))?;
 
         Ok(HttpResponse::new(status, headers, body))
     }

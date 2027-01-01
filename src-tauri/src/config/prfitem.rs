@@ -9,11 +9,13 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, bail};
+use clash_verge_network::RequestDiagnostic;
 use clash_verge_profile::{CompanionKind, RemoteProfileRefresh};
-use clash_verge_subscription::{decode_subscription, parse_subscription_url};
-use std::time::Duration;
+use clash_verge_subscription::{SubscriptionError, decode_subscription, parse_subscription_url};
+use std::time::{Duration, Instant};
 use tauri::Url;
 use tokio::fs;
+use tracing::instrument::WithSubscriber as _;
 use tristr::alias::String;
 
 /// Builds an item from a partial value that must include `itype`.
@@ -114,14 +116,25 @@ pub(crate) async fn download_subscription(
     option: Option<&PrfOption>,
     proxy: ProxyType,
 ) -> Result<DownloadedSubscription> {
+    let started = Instant::now();
+    let route = match proxy {
+        ProxyType::None => "direct",
+        ProxyType::Localhost => "clash_proxy",
+        ProxyType::System => "system_proxy",
+    };
+    let failure = |stage: &str, kind: &str, status: Option<u16>| {
+        let status = status.map_or_else(|| "-".to_owned(), |code| code.to_string());
+        anyhow::anyhow!(
+            "subscription failed: stage={stage} kind={kind} requested_route={route} status={status} elapsed_ms={}",
+            started.elapsed().as_millis()
+        )
+    };
     let accept_invalid_certs = option.is_some_and(|o| o.danger_accept_invalid_certs.unwrap_or(false));
     let user_agent = option.and_then(|o| o.user_agent.clone());
     let timeout = option.and_then(|o| o.timeout_seconds).unwrap_or(20);
-    let url = parse_subscription_url(url).map_err(|e| {
-        let input = help::mask_url(url);
-        anyhow::anyhow!("failed to parse subscription URL: {e:?}, input: {input}")
-    })?;
+    let url = parse_subscription_url(url).map_err(|_| failure("parse", "invalid_url", None))?;
 
+    // reqwest logs hosts before returning an error. https://docs.rs/reqwest/0.13.6/src/reqwest/connect.rs.html#933
     let resp = match NetworkManager::new()
         .get(
             url.as_str(),
@@ -130,21 +143,34 @@ pub(crate) async fn download_subscription(
             user_agent.map(std::string::String::from),
             accept_invalid_certs,
         )
+        .with_subscriber(tracing::Dispatch::none())
         .await
     {
         Ok(r) => r,
         Err(e) => {
+            let diagnostic = RequestDiagnostic::from_error(&e);
+            let error = failure(diagnostic.stage, diagnostic.kind, diagnostic.status);
+            let error = match diagnostic.legacy_tls_notice {
+                Some(notice) => error.context(notice),
+                None => error,
+            };
             tokio::time::sleep(Duration::from_millis(100)).await;
-            return Err(e).context("failed to fetch remote profile");
+            return Err(error);
         }
     };
 
     let status_code = resp.status();
     if !status_code.is_success() {
-        bail!("failed to fetch remote profile with status {status_code}")
+        return Err(failure("response", "http_status", Some(status_code.as_u16())));
     }
 
-    let document = decode_subscription(&url, resp.headers(), resp.text())?;
+    let document = decode_subscription(&url, resp.headers(), resp.text()).map_err(|error| {
+        let kind = match error {
+            SubscriptionError::InvalidYaml(_) => "invalid_yaml",
+            SubscriptionError::MissingProviders => "missing_providers",
+        };
+        failure("decode", kind, Some(status_code.as_u16()))
+    })?;
     let extra = document.usage.map(|usage| PrfExtra {
         upload: usage.upload,
         download: usage.download,
@@ -234,20 +260,113 @@ mod tests {
     use super::*;
     use tokio::{
         io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
     };
 
+    async fn read_request(socket: &mut BufReader<TcpStream>) -> std::io::Result<std::string::String> {
+        let mut request = std::string::String::new();
+        socket.read_line(&mut request).await?;
+        let mut line = std::string::String::new();
+        loop {
+            line.clear();
+            if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
+                return Ok(request);
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn masks_invalid_subscription_url() -> Result<()> {
-        let input = "https://example.com:bad/long-synthetic-segment?key=synthetic";
+    async fn invalid_subscription_url_omits_input() -> Result<()> {
+        let input = "https://synthetic-user:synthetic-password@example.invalid:bad/t7?token=synthetic";
         let error = download_subscription(input, None, ProxyType::None)
             .await
             .err()
             .context("expected an invalid port")?;
-        assert_eq!(
-            error.to_string(),
-            "failed to parse subscription URL: InvalidPort, input: https://example.com:bad/***?key=***"
+        assert!(
+            format!("{error:?}")
+                .starts_with("subscription failed: stage=parse kind=invalid_url requested_route=direct status=-")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscription_transport_error_omits_request_secrets() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let url =
+            format!("http://synthetic-user:synthetic-password@{address}/t7?token=synthetic-query#synthetic-fragment");
+        let server = async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            assert!(read_request(&mut socket).await?.contains("/t7?token=synthetic-query"));
+            Ok::<_, std::io::Error>(())
+        };
+        let option = PrfOption {
+            timeout_seconds: Some(3),
+            ..Default::default()
+        };
+        let (received, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, download_subscription(&url, Some(&option), ProxyType::None))
+        })
+        .await?;
+        received?;
+        let error = result.err().context("expected a transport failure")?;
+        for report in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+            format!("{error:#?}"),
+        ] {
+            for secret in ["127.0.0.1", "/t7", "token=", "synthetic-"] {
+                assert!(!report.contains(secret), "unexpected request data");
+            }
+        }
+        assert_eq!(error.chain().count(), 1);
+        let message = error.to_string();
+        assert!(message.contains("stage=request"));
+        assert!(
+            ["kind=transport", "kind=unexpected_eof", "kind=connection_reset"]
+                .iter()
+                .any(|kind| message.contains(kind))
+        );
+        assert!(message.contains("requested_route=direct status=- elapsed_ms="));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscription_http_error_preserves_status_without_redirect_secrets() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/t7?token=synthetic-query", listener.local_addr()?);
+        let server = async move {
+            for (request_target, response) in [
+                (
+                    "/t7?token=synthetic-query",
+                    "HTTP/1.1 302 Found\r\nLocation: /k8?follow=synthetic-redirect\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                (
+                    "/k8?follow=synthetic-redirect",
+                    "HTTP/1.1 403 synthetic-status\r\nContent-Length: 14\r\nConnection: close\r\n\r\nsynthetic-body",
+                ),
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut socket = BufReader::new(socket);
+                assert!(read_request(&mut socket).await?.contains(request_target));
+                socket.get_mut().write_all(response.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let (received, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, download_subscription(&url, None, ProxyType::None))
+        })
+        .await?;
+        received?;
+        let error = result.err().context("expected an HTTP failure")?;
+        for report in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(report.contains("stage=response kind=http_status requested_route=direct status=403"));
+            assert!(!report.contains("synthetic-"));
+            assert!(!report.contains("/k8"));
+        }
         Ok(())
     }
 

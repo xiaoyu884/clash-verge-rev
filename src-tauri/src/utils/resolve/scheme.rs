@@ -73,8 +73,9 @@ async fn fetch_profile_item(url: &str, name: Option<&String>) -> Option<PrfItem>
     match build_remote_profile(url, name, None, None).await {
         Ok(item) => Some(item),
         Err(e) => {
-            logging!(error, Type::Config, "failed to parse profile from url: {:?}", e);
-            handle::Handle::notice(NoticeStatus::ImportSubUrlError, e.to_string());
+            let message = help::mask_err(&format!("{e:#}"));
+            logging!(error, Type::Config, "failed to fetch subscription: {message}");
+            handle::Handle::notice(NoticeStatus::ImportSubUrlError, message);
             None
         }
     }
@@ -105,13 +106,14 @@ async fn refresh_core_config() {
     match CoreManager::global().update_config_forced().await {
         Ok(outcome) if outcome.is_valid() => handle::Handle::refresh_clash(),
         Ok(outcome) => {
-            let message = outcome.to_string();
+            let message = outcome.subscription_diagnostic();
             logging!(warn, Type::Config, "Apply config failed: {}", message);
             handle::Handle::notice(NoticeStatus::ConfigValidateError, message);
         }
-        Err(err) => {
-            logging!(error, Type::Config, "Apply config error: {err:#}");
-            handle::Handle::notice(NoticeStatus::UpdateFailed, format!("{err}"));
+        Err(error) => {
+            let message = help::mask_err(&format!("{error:#}"));
+            logging!(error, Type::Config, "Apply config error: {message}");
+            handle::Handle::notice(NoticeStatus::UpdateFailed, message);
         }
     }
 }
