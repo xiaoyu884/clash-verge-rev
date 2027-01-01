@@ -2,9 +2,9 @@ name: Subscription privacy
 
 on:
   push:
-    branches: ['fix/subscription-log-privacy*']
+    branches: ['fix/subscription-log-privacy-2.6.0']
   pull_request:
-    branches: ['fix/subscription-log-privacy*']
+    branches: ['fix/subscription-log-privacy-2.6.0']
 
 permissions:
   contents: read
@@ -29,9 +29,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p clash-verge --lib --features clippy subscription -- --test-threads=1 | tee "$RUNNER_TEMP/results"
-          for case in invalid_subscription_url_omits_input subscription_transport_error_omits_request_secrets subscription_http_error_preserves_status_without_redirect_secrets subscription_validation_omits_embedded_urls_but_retains_diagnostics; do
+          cargo test --locked -p clash-verge --lib --features clippy -- --test-threads=1 | tee "$RUNNER_TEMP/results"
+          for case in legacy_tls_notice_survives_network_context invalid_subscription_url_omits_input subscription_transport_error_omits_request_secrets subscription_http_error_preserves_status_without_redirect_secrets subscription_validation_omits_embedded_urls_but_retains_diagnostics; do
             grep -Fq "::$case ... ok" "$RUNNER_TEMP/results"
           done
           cargo test --locked -p clash-verge-subscription
-          cargo test --locked -p clash-verge --lib --features clippy legacy_tls_notice_survives_network_context | grep -F "legacy_tls_notice_survives_network_context ... ok"
