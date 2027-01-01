@@ -1,6 +1,11 @@
+mod diagnostic;
+
+pub(crate) use diagnostic::RequestDiagnostic;
+
 use crate::config::MixedPort;
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose};
+use diagnostic::{LegacyTls, ResponseBody};
 use reqwest::{
     Client, Proxy, StatusCode,
     header::{HeaderMap, HeaderValue, USER_AGENT},
@@ -145,15 +150,14 @@ impl NetworkManager {
         })
     }
 
-    fn context_reqwest_error(err: reqwest::Error, context: &'static str) -> anyhow::Error {
+    fn context_reqwest_error(
+        err: reqwest::Error,
+        context: impl std::fmt::Display + Send + Sync + 'static,
+    ) -> anyhow::Error {
         let legacy_tls = Self::is_legacy_tls_protocol_error(&err);
         let err = anyhow::Error::new(err).context(context);
 
-        if legacy_tls {
-            err.context("Subscription server uses legacy TLS; only TLS 1.2/1.3 is supported. TLS 1.0/1.1 is insecure")
-        } else {
-            err
-        }
+        if legacy_tls { err.context(LegacyTls) } else { err }
     }
 
     fn is_legacy_tls_protocol_error(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -239,7 +243,7 @@ impl NetworkManager {
         let body = match response.text().await {
             Ok(text) => text.into(),
             Err(e) => {
-                return Err(Self::context_reqwest_error(e, "Failed to read response body"));
+                return Err(Self::context_reqwest_error(e, ResponseBody(status)));
             }
         };
 

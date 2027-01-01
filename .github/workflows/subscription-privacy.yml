@@ -1,0 +1,37 @@
+name: Subscription privacy
+
+on:
+  push:
+    branches: ['fix/subscription-log-privacy*']
+  pull_request:
+    branches: ['fix/subscription-log-privacy*']
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libxslt1.1 patchelf
+      - name: Verify subscription diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p clash-verge --lib --features clippy subscription -- --test-threads=1 | tee "$RUNNER_TEMP/results"
+          for case in invalid_subscription_url_omits_input subscription_transport_error_omits_request_secrets subscription_http_error_preserves_status_without_redirect_secrets subscription_validation_omits_embedded_urls_but_retains_diagnostics; do
+            grep -Fq "::$case ... ok" "$RUNNER_TEMP/results"
+          done
+          cargo test --locked -p clash-verge-subscription
+          cargo test --locked -p clash-verge --lib --features clippy legacy_tls_notice_survives_network_context | grep -F "legacy_tls_notice_survives_network_context ... ok"

@@ -8,10 +8,7 @@ use crate::{
         notify::{NoticeStatus, Refresh, announce},
         validate::ValidationOutcome,
     },
-    utils::{
-        help::{mask_err, mask_url},
-        network::ProxyType,
-    },
+    utils::{help::mask_err, network::ProxyType},
 };
 use anyhow::{Result, bail};
 use clash_verge_logging::{Type, logging};
@@ -33,16 +30,7 @@ async fn should_update_profile(uid: &str, ignore_auto_update: bool) -> Result<Op
         logging!(info, Type::Config, "[订阅更新] 禁止自动更新，跳过更新");
         Ok(None)
     } else {
-        logging!(
-            info,
-            Type::Config,
-            "[订阅更新] 远程订阅，URL: {}",
-            mask_url(
-                item.url
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Profile URL is None"))?
-            )
-        );
+        logging!(info, Type::Config, "[订阅更新] 远程订阅");
         Ok(Some((
             item.url.clone().ok_or_else(|| anyhow::anyhow!("Profile URL is None"))?,
             item.option.clone(),
@@ -61,13 +49,6 @@ async fn perform_profile_update(
     let options = PrfOption::merge(profile_options, overrides);
     let options = options.as_ref();
     let configured_proxy = subscription_proxy(options);
-    let profiles = Config::profiles().await;
-    let profiles_arc = profiles.latest_arc();
-    let profile_name = profiles_arc
-        .get_item(uid)
-        .ok()
-        .and_then(|item| item.name.clone())
-        .unwrap_or_else(|| String::from("UnKnown Profile"));
 
     #[derive(Clone, Copy)]
     enum Strategy {
@@ -133,21 +114,23 @@ async fn perform_profile_update(
             let refresh = prepare_remote_refresh(downloaded, options).await?;
             save_remote_refresh(uid, url, refresh).await?;
             if !matches!(strategy, Strategy::Configured) {
-                handle::Handle::notice(NoticeStatus::UpdateWithClashProxy, profile_name.as_str());
+                handle::Handle::notice(
+                    NoticeStatus::UpdateWithClashProxy,
+                    current.name.as_deref().unwrap_or("UnKnown Profile"),
+                );
             }
             return Ok(());
         }
         Err(error) => error,
     };
 
-    let last_err = mask_err(&last_err.to_string());
     if is_manual_trigger {
         handle::Handle::notice(
             NoticeStatus::UpdateFailedEvenWithClash,
-            format!("{profile_name} - {last_err}"),
+            format!("{uid} - {}", mask_err(&format!("{last_err:#}"))),
         );
     }
-    bail!(last_err)
+    Err(last_err)
 }
 
 #[tracing::instrument(skip_all, level = "info", fields(uid = %uid, manual = is_manual_trigger))]
@@ -174,7 +157,7 @@ pub async fn update_profile(uid: &str, option: Option<&PrfOption>, is_manual_tri
             }
             result => {
                 let message = match result {
-                    Ok(outcome) => outcome.to_string(),
+                    Ok(outcome) => outcome.subscription_diagnostic(),
                     Err(err) => err.to_string(),
                 };
                 let message = mask_err(&message);

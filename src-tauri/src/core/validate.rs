@@ -124,15 +124,25 @@ pub enum ValidationOutcome {
 
 impl ValidationOutcome {
     pub fn invalid(kind: ValidationErrorKind, message: impl Into<String>) -> Self {
-        Self::Invalid {
-            kind,
-            message: message.into(),
-        }
+        let message = message.into();
+        let message = if help::mask_err(message.as_str()) == message.as_str() {
+            message
+        } else {
+            format!("validation failed: stage=apply kind={kind:?}").into()
+        };
+        Self::Invalid { kind, message }
     }
 
     pub fn invalid_from_message(message: impl Into<String>) -> Self {
         let message = message.into();
         Self::invalid(ValidationErrorKind::from_message(&message), message)
+    }
+
+    pub(crate) fn subscription_diagnostic(&self) -> std::string::String {
+        match self {
+            Self::Invalid { kind, .. } => format!("subscription failed: stage=apply kind={kind:?}"),
+            _ => self.to_string(),
+        }
     }
 
     pub const fn is_valid(&self) -> bool {
@@ -369,7 +379,7 @@ impl CoreConfigValidator {
         logging!(info, Type::Validate, "-------- 验证结果 --------");
 
         if !stderr.is_empty() {
-            logging!(info, Type::Validate, "stderr输出:\n{:?}", stderr);
+            logging!(info, Type::Validate, "Core validation stderr: {} bytes", stderr.len());
         }
 
         if has_error {
@@ -453,3 +463,20 @@ fn contains_any_keyword<'a>(buf: &'a [u8], keywords: &'a [&str]) -> bool {
 }
 
 singleton!(CoreConfigValidator, CORECONFIGVALIDATOR);
+
+#[cfg(test)]
+mod tests {
+    use super::{ValidationErrorKind, ValidationOutcome};
+
+    #[test]
+    fn subscription_validation_omits_embedded_urls_but_retains_diagnostics() {
+        let invalid = ValidationOutcome::invalid(
+            ValidationErrorKind::CoreRejected,
+            "duplicate name: https://example.invalid/short?token=synthetic",
+        );
+        assert_eq!(invalid.to_string(), "validation failed: stage=apply kind=CoreRejected");
+        assert!(!format!("{invalid:?}").contains("synthetic"));
+        let plain = ValidationOutcome::invalid(ValidationErrorKind::YamlSyntax, "invalid YAML at line 7");
+        assert_eq!(plain.to_string(), "invalid YAML at line 7");
+    }
+}

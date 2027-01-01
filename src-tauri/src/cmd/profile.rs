@@ -26,12 +26,12 @@ use tristr::alias::String;
 
 static CURRENT_SWITCHING_PROFILE: AtomicBool = AtomicBool::new(false);
 
-fn profile_import_error(err: &anyhow::Error) -> std::string::String {
-    if let Some(cause) = err.chain().find(|cause| cause.to_string().contains("TLS 1.0/1.1")) {
-        return cause.to_string();
+fn profile_import_error(message: &str) -> std::string::String {
+    if message.contains("TLS 1.0/1.1") {
+        return message.to_owned();
     }
 
-    format!("导入订阅失败: {err:#}")
+    format!("导入订阅失败: {message}")
 }
 
 #[tauri::command]
@@ -68,14 +68,15 @@ pub async fn enhance_profiles() -> CmdResult<ValidationOutcome> {
 }
 
 #[tauri::command]
-#[tracing::instrument(skip_all, level = "info", fields(url = %help::mask_url(&url), uid = tracing::field::Empty))]
+#[tracing::instrument(skip_all, level = "info", fields(uid = tracing::field::Empty))]
 #[specta::specta]
 pub async fn import_profile(url: std::string::String, option: Option<PrfOption>) -> CmdResult {
     let item = &mut match build_remote_profile(&url, None, None, option.as_ref()).await {
         Ok(it) => it,
         Err(e) => {
-            logging!(error, Type::Cmd, "[导入订阅] 下载失败: {e:#}");
-            return Err(coded_error("PROFILE_IMPORT_FAILED", profile_import_error(&e)));
+            let message = help::mask_err(&format!("{e:#}"));
+            logging!(error, Type::Cmd, "[导入订阅] 下载失败: {message}");
+            return Err(coded_error("PROFILE_IMPORT_FAILED", profile_import_error(&message)));
         }
     };
 

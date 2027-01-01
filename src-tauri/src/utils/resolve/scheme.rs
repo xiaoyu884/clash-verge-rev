@@ -19,19 +19,12 @@ pub(super) async fn resolve_scheme(param: &str) -> Result<()> {
     } else {
         param
     };
-    let masked_deep_link = help::mask_url(param_str);
+    logging!(debug, Type::Config, "received subscription deep link");
 
-    logging!(debug, Type::Config, "received deep link: {masked_deep_link}");
-
-    let link_parsed = Url::parse(param_str)
-        .map_err(|e| anyhow::anyhow!("failed to parse deep link: {e:?}, param: {masked_deep_link}"))?;
+    let link_parsed = Url::parse(param_str).map_err(|e| anyhow::anyhow!("failed to parse deep link: {e:?}"))?;
 
     let Some(link) = decode_subscription_link(&link_parsed) else {
-        logging!(
-            warn,
-            Type::Config,
-            "missing url parameter in deep link: {masked_deep_link}"
-        );
+        logging!(warn, Type::Config, "missing url parameter in subscription deep link");
         return Ok(());
     };
 
@@ -76,8 +69,9 @@ async fn fetch_profile_item(url: &str, name: Option<&String>) -> Option<PrfItem>
     match build_remote_profile(url, name, None, None).await {
         Ok(item) => Some(item),
         Err(e) => {
-            logging!(error, Type::Config, "failed to parse profile from url: {:?}", e);
-            handle::Handle::notice(NoticeStatus::ImportSubUrlError, e.to_string());
+            let message = format!("{e:#}");
+            logging!(error, Type::Config, "failed to download subscription: {message}");
+            handle::Handle::notice(NoticeStatus::ImportSubUrlError, message);
             None
         }
     }
@@ -108,13 +102,14 @@ async fn refresh_core_config() {
     match CoreManager::global().update_config_forced().await {
         Ok(outcome) if outcome.is_valid() => handle::Handle::refresh_clash(),
         Ok(outcome) => {
-            let message = outcome.to_string();
+            let message = outcome.subscription_diagnostic();
             logging!(warn, Type::Config, "Apply config failed: {}", message);
             handle::Handle::notice(NoticeStatus::ConfigValidateError, message);
         }
         Err(err) => {
-            logging!(error, Type::Config, "Apply config error: {err:#}");
-            handle::Handle::notice(NoticeStatus::UpdateFailed, format!("{err}"));
+            let message = help::mask_err(&format!("{err:#}"));
+            logging!(error, Type::Config, "Apply config error: {message}");
+            handle::Handle::notice(NoticeStatus::UpdateFailed, message);
         }
     }
 }
